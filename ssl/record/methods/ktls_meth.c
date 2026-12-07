@@ -526,7 +526,15 @@ static int ktls_post_encryption_processing(OSSL_RECORD_LAYER *rl,
     WPACKET *thispkt,
     TLS_RL_RECORD *thiswr)
 {
-    /* The kernel does anything that is needed, so nothing to do here */
+    /*
+     * For ciphers with a per-key record limit, reserve the sequence number
+     * before handing the record to the kernel.  ktls_prepare_write_bio()
+     * makes these writes atomic, so one reservation corresponds to exactly
+     * one kernel TLS record even if a nonblocking send has to be retried.
+     */
+    if (rl->max_sequence != 0)
+        return tls_increment_sequence_ctr(rl);
+
     return 1;
 }
 
@@ -534,9 +542,12 @@ static int ktls_prepare_write_bio(OSSL_RECORD_LAYER *rl, int type)
 {
     /*
      * To prevent coalescing of control and data messages,
-     * such as in buffer_write, we flush the BIO
+     * such as in buffer_write, we flush the BIO.  Limited AEADs use an
+     * explicit record-type control message for application data as well.
+     * Both supported KTLS backends send such a message atomically, making
+     * OpenSSL's record count identical to the kernel's record count.
      */
-    if (type != SSL3_RT_APPLICATION_DATA) {
+    if (type != SSL3_RT_APPLICATION_DATA || rl->max_sequence != 0) {
         int ret, i = BIO_flush(rl->bio);
 
         if (i <= 0) {

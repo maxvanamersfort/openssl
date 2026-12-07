@@ -2251,11 +2251,12 @@ static int ping_pong_query(SSL *clientssl, SSL *serverssl)
     if (!TEST_mem_eq(cbuf, sizeof(cbuf), sbuf, sizeof(sbuf)))
         goto end;
 
-    /*
-     * If ktls is used then kernel sequences are used instead of
-     * OpenSSL sequences
-     */
-    if (!BIO_get_ktls_send(clientsc->wbio)) {
+    /* Limited KTLS AEADs reserve one shadow sequence per atomic record. */
+    if (BIO_get_ktls_send(clientsc->wbio)
+        && clientsc->rlayer.wrl->max_sequence != 0) {
+        if (!TEST_uint64_t_eq(crec_wseq_after, crec_wseq_before + 1))
+            goto end;
+    } else if (!BIO_get_ktls_send(clientsc->wbio)) {
         if (!TEST_uint64_t_ne(crec_wseq_before, crec_wseq_after))
             goto end;
     } else {
@@ -2263,7 +2264,11 @@ static int ping_pong_query(SSL *clientssl, SSL *serverssl)
             goto end;
     }
 
-    if (!BIO_get_ktls_send(serversc->wbio)) {
+    if (BIO_get_ktls_send(serversc->wbio)
+        && serversc->rlayer.wrl->max_sequence != 0) {
+        if (!TEST_uint64_t_eq(srec_wseq_after, srec_wseq_before + 1))
+            goto end;
+    } else if (!BIO_get_ktls_send(serversc->wbio)) {
         if (!TEST_uint64_t_ne(srec_wseq_before, srec_wseq_after))
             goto end;
     } else {
@@ -2305,6 +2310,8 @@ static int execute_test_ktls(int cis_ktls, int sis_ktls,
     const size_t bufsz = SSL3_RT_MAX_PLAIN_LENGTH + 16;
     int ret;
     size_t offset = 0, i;
+    uint64_t ktls_sequence = 0;
+    static const unsigned char limit_test_msg[] = "limit";
 
     if (!TEST_true(create_test_sockets(&cfd, &sfd, SOCK_STREAM, NULL)))
         goto end;
@@ -2413,6 +2420,10 @@ static int execute_test_ktls(int cis_ktls, int sis_ktls,
     if (!TEST_ptr(buf))
         goto end;
 
+    if (BIO_get_ktls_send(clientsc->wbio)
+        && clientsc->rlayer.wrl->max_sequence != 0)
+        ktls_sequence = clientsc->rlayer.wrl->sequence;
+
     /*
      * Write some data that exceeds the maximum record length. KTLS may choose
      * to coalesce this data into a single buffer when we read it again.
@@ -2421,6 +2432,12 @@ static int execute_test_ktls(int cis_ktls, int sis_ktls,
         if (!TEST_true(SSL_get_error(clientssl, ret) == SSL_ERROR_WANT_WRITE))
             goto end;
     }
+
+    if (BIO_get_ktls_send(clientsc->wbio)
+        && clientsc->rlayer.wrl->max_sequence != 0
+        && !TEST_uint64_t_eq(clientsc->rlayer.wrl->sequence,
+            ktls_sequence + 2))
+        goto end;
 
     /* Now check that we can read all the data we wrote */
     do {
@@ -2438,6 +2455,19 @@ static int execute_test_ktls(int cis_ktls, int sis_ktls,
     for (i = 0; i < bufsz; i++)
         if (!TEST_true(buf[i] == 0))
             goto end;
+
+    if (BIO_get_ktls_send(clientsc->wbio)
+        && clientsc->rlayer.wrl->max_sequence != 0) {
+        clientsc->rlayer.wrl->sequence = clientsc->rlayer.wrl->max_sequence;
+        ERR_clear_error();
+        ret = SSL_write(clientssl, limit_test_msg, sizeof(limit_test_msg));
+        if (!TEST_int_eq(ret, -1)
+            || !TEST_int_eq(SSL_get_error(clientssl, ret), SSL_ERROR_SSL)
+            || !TEST_int_eq(ERR_GET_REASON(ERR_peek_last_error()),
+                SSL_R_AEAD_USAGE_LIMIT_REACHED))
+            goto end;
+        ERR_clear_error();
+    }
 
     testresult = 1;
 end:
