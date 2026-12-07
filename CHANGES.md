@@ -35,7 +35,8 @@ OpenSSL 4.2
 
  * Enforced the per-key AEAD usage limit for TLS 1.3 AES-GCM write keys.
    OpenSSL now initiates a KeyUpdate before the limit is reached. KTLS sends
-   limited records atomically and fails closed before exhausting the key.
+   regular limited records atomically, accounts for platform-specific
+   `sendfile` record boundaries, and fails closed before exhausting the key.
 
    *Max van Amersfort*
 

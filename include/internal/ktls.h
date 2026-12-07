@@ -29,7 +29,9 @@
 #if defined(__FreeBSD__)
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/ktls.h>
+#include <unistd.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <openssl/ssl3.h>
@@ -199,6 +201,41 @@ static ossl_inline int ktls_read_record(int fd, void *data, size_t length)
  * KTLS enables the sendfile system call to send data from a file over
  * TLS.
  */
+static ossl_inline int ktls_sendfile_record_count(int s, off_t off,
+    size_t size, uint64_t *records)
+{
+    size_t page_size = (size_t)getpagesize();
+    unsigned int max_frame_len = TLS_MAX_MSG_SIZE_V10_2;
+    size_t max_frame_len_size = sizeof(max_frame_len);
+    uint64_t page_offset, pages, max_pages;
+
+    (void)s;
+    *records = 0;
+    if (size == 0)
+        return 1;
+    if (off < 0 || page_size == 0) {
+        errno = EINVAL;
+        return 0;
+    }
+
+    /* Fall back to one page per record if the read-only tunable is hidden. */
+    if (sysctlbyname("kern.ipc.tls.maxlen", &max_frame_len,
+            &max_frame_len_size, NULL, 0)
+        != 0
+        || max_frame_len == 0)
+        max_frame_len = (unsigned int)page_size;
+
+    max_pages = (uint64_t)(max_frame_len / page_size)
+        + (max_frame_len % page_size != 0);
+    page_offset = (uint64_t)off % page_size;
+    pages = (uint64_t)(size / page_size);
+    size %= page_size;
+    pages += (page_offset + size) / page_size
+        + ((page_offset + size) % page_size != 0);
+    *records = pages / max_pages + (pages % max_pages != 0);
+    return 1;
+}
+
 static ossl_inline int ktls_sendfile(int s, int fd, off_t off, size_t size,
     ossl_ssize_t *sbytes, int flags)
 {
@@ -255,6 +292,10 @@ static ossl_inline int ktls_sendfile(int s, int fd, off_t off, size_t size,
 
 #ifndef TLS_RX
 #define TLS_RX 2
+#endif
+
+#ifndef TLS_TX_MAX_PAYLOAD_LEN
+#define TLS_TX_MAX_PAYLOAD_LEN 5
 #endif
 
 struct tls_crypto_info_all {
@@ -365,6 +406,32 @@ static ossl_inline int ktls_send_ctrl_message(int fd,
  * KTLS enables the sendfile system call to send data from a file over TLS.
  * @flags are ignored on Linux. (placeholder for FreeBSD sendfile)
  * */
+static ossl_inline int ktls_sendfile_record_count(int s, off_t off,
+    size_t size, uint64_t *records)
+{
+    uint16_t max_payload = SSL3_RT_MAX_PLAIN_LENGTH;
+    socklen_t max_payload_len = sizeof(max_payload);
+
+    (void)off;
+    *records = 0;
+    if (size == 0)
+        return 1;
+
+    if (getsockopt(s, SOL_TLS, TLS_TX_MAX_PAYLOAD_LEN,
+            &max_payload, &max_payload_len)
+        != 0
+        && errno != ENOPROTOOPT)
+        return 0;
+    if (max_payload == 0) {
+        errno = EINVAL;
+        return 0;
+    }
+
+    *records = (uint64_t)(size / max_payload)
+        + (size % max_payload != 0);
+    return 1;
+}
+
 static ossl_inline int ktls_sendfile(int s, int fd, off_t off, size_t size, ossl_ssize_t *sbytes, int flags)
 {
     ossl_ssize_t sent;

@@ -190,6 +190,10 @@ int ssl_release_record(SSL_CONNECTION *s, TLS_RECORD *rr, size_t length);
 int ossl_tls_handle_rlayer_return(SSL_CONNECTION *s, int writing, int ret,
     char *file, int line);
 
+int ossl_tls_record_has_usage_limit(OSSL_RECORD_LAYER *rl);
+int ossl_tls_record_check_usage(OSSL_RECORD_LAYER *rl, uint64_t records);
+int ossl_tls_record_add_usage(OSSL_RECORD_LAYER *rl, uint64_t records);
+
 int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
     int direction, int level,
     unsigned char *secret, size_t secretlen,

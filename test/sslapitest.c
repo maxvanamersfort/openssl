@@ -2503,8 +2503,12 @@ static int execute_test_ktls_sendfile(int tls_version, const char *cipher,
     BIO *out = NULL, *in = NULL;
     int cfd = -1, sfd = -1, ffd, err;
     ssize_t chunk_size = 0;
+    ossl_ssize_t sent;
+    size_t received;
     off_t chunk_off = 0;
     int testresult = 0;
+    int test_usage_limit;
+    uint64_t expected_records = 0, records, wseq_before;
     FILE *ffdp;
     SSL_CONNECTION *serversc;
 
@@ -2568,6 +2572,19 @@ static int execute_test_ktls_sendfile(int tls_version, const char *cipher,
         goto end;
     }
 
+#if defined(OPENSSL_SYS_LINUX)
+    if (ossl_tls_record_has_usage_limit(serversc->rlayer.wrl)) {
+        uint16_t max_payload = 4096;
+
+        /* Exercise accounting when Linux splits below OpenSSL's fragment. */
+        (void)setsockopt(sfd, SOL_TLS, TLS_TX_MAX_PAYLOAD_LEN,
+            &max_payload, sizeof(max_payload));
+    }
+#endif
+
+    test_usage_limit = ossl_tls_record_has_usage_limit(serversc->rlayer.wrl);
+    wseq_before = serversc->rlayer.wrl->sequence;
+
     if (!TEST_int_gt(RAND_bytes_ex(libctx, buf, SENDFILE_SZ, 0), 0))
         goto end;
 
@@ -2586,20 +2603,31 @@ static int execute_test_ktls_sendfile(int tls_version, const char *cipher,
 
     while (chunk_off < SENDFILE_SZ) {
         chunk_size = min(SENDFILE_CHUNK, SENDFILE_SZ - chunk_off);
-        while ((err = SSL_sendfile(serverssl,
-                    ffd,
-                    chunk_off,
-                    chunk_size,
-                    0))
-            != chunk_size) {
-            if (SSL_get_error(serverssl, err) != SSL_ERROR_WANT_WRITE)
+        sent = 0;
+        while (sent < chunk_size) {
+            err = (int)SSL_sendfile(serverssl, ffd, chunk_off + sent,
+                (size_t)(chunk_size - sent), 0);
+            if (err > 0) {
+                if (test_usage_limit) {
+                    if (!TEST_true(ktls_sendfile_record_count(sfd,
+                            chunk_off + sent, (size_t)err, &records)))
+                        goto end;
+                    expected_records += records;
+                }
+                sent += err;
+            } else if (SSL_get_error(serverssl, err)
+                != SSL_ERROR_WANT_WRITE) {
                 goto end;
+            }
         }
-        while ((err = SSL_read(clientssl,
-                    buf_dst + chunk_off,
-                    chunk_size))
-            != chunk_size) {
-            if (SSL_get_error(clientssl, err) != SSL_ERROR_WANT_READ)
+
+        received = 0;
+        while (received < (size_t)chunk_size) {
+            err = SSL_read(clientssl, buf_dst + chunk_off + received,
+                (size_t)chunk_size - received);
+            if (err > 0)
+                received += (size_t)err;
+            else if (SSL_get_error(clientssl, err) != SSL_ERROR_WANT_READ)
                 goto end;
         }
 
@@ -2611,6 +2639,76 @@ static int execute_test_ktls_sendfile(int tls_version, const char *cipher,
             goto end;
 
         chunk_off += chunk_size;
+    }
+
+    if (test_usage_limit
+        && !TEST_uint64_t_eq(serversc->rlayer.wrl->sequence - wseq_before,
+            expected_records))
+        goto end;
+
+    if (test_usage_limit) {
+        /* An unaligned FreeBSD range spans an extra file page and record. */
+        chunk_off = 1;
+        chunk_size = SENDFILE_CHUNK;
+        if (!TEST_true(ktls_sendfile_record_count(sfd, chunk_off,
+                (size_t)chunk_size, &records)))
+            goto end;
+        wseq_before = serversc->rlayer.wrl->sequence;
+        expected_records = 0;
+        sent = 0;
+        while (sent < chunk_size) {
+            err = (int)SSL_sendfile(serverssl, ffd, chunk_off + sent,
+                (size_t)(chunk_size - sent), 0);
+            if (err > 0) {
+                if (!TEST_true(ktls_sendfile_record_count(sfd,
+                        chunk_off + sent, (size_t)err, &records)))
+                    goto end;
+                expected_records += records;
+                sent += err;
+            } else if (SSL_get_error(serverssl, err)
+                != SSL_ERROR_WANT_WRITE) {
+                goto end;
+            }
+        }
+
+        received = 0;
+        while (received < (size_t)chunk_size) {
+            err = SSL_read(clientssl, buf_dst + received,
+                (size_t)chunk_size - received);
+            if (err > 0)
+                received += (size_t)err;
+            else if (SSL_get_error(clientssl, err) != SSL_ERROR_WANT_READ)
+                goto end;
+        }
+        if (!TEST_mem_eq(buf_dst, chunk_size, buf + chunk_off, chunk_size)
+            || !TEST_uint64_t_eq(serversc->rlayer.wrl->sequence - wseq_before,
+                expected_records))
+            goto end;
+
+        ERR_clear_error();
+        err = (int)SSL_sendfile(serverssl, ffd, (off_t)-1, 1, 0);
+        if (!TEST_int_eq(err, -1)
+            || !TEST_int_eq(SSL_get_error(serverssl, err),
+                SSL_ERROR_SYSCALL))
+            goto end;
+        ERR_clear_error();
+
+        serversc->rlayer.wrl->sequence
+            = serversc->rlayer.wrl->max_sequence;
+        err = (int)SSL_sendfile(serverssl, ffd, 0, 1, 0);
+        if (!TEST_int_eq(err, -1)
+            || !TEST_int_eq(SSL_get_error(serverssl, err), SSL_ERROR_SSL)
+            || !TEST_int_eq(ERR_GET_REASON(ERR_peek_last_error()),
+                SSL_R_AEAD_USAGE_LIMIT_REACHED))
+            goto end;
+        ERR_clear_error();
+
+        /* A usage-limit failure must leave the connection terminally failed. */
+        err = (int)SSL_sendfile(serverssl, ffd, 0, 1, 0);
+        if (!TEST_int_eq(err, -1)
+            || !TEST_int_eq(SSL_get_error(serverssl, err), SSL_ERROR_SSL))
+            goto end;
+        ERR_clear_error();
     }
 
     testresult = 1;

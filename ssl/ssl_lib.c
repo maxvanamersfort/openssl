@@ -2892,7 +2892,8 @@ ossl_ssize_t SSL_sendfile(SSL *s, int fd, off_t offset, size_t size, int flags)
 {
     SSL_CONNECTION *sc = SSL_CONNECTION_FROM_SSL_ONLY(s);
 #ifndef OPENSSL_NO_KTLS
-    ossl_ssize_t sbytes;
+    ossl_ssize_t sbytes = 0;
+    uint64_t requested_records = 0, sent_records = 0;
 #endif
     int ret;
 
@@ -2950,7 +2951,38 @@ ossl_ssize_t SSL_sendfile(SSL *s, int fd, off_t offset, size_t size, int flags)
     sc->statem.error_state = ERROR_STATE_SSL;
     return -1;
 #else
+    if (ossl_tls_record_has_usage_limit(sc->rlayer.wrl)) {
+        if (!ktls_sendfile_record_count(SSL_get_wfd(s), offset, size,
+                &requested_records)) {
+            ERR_raise_data(ERR_LIB_SYS, get_last_sys_error(),
+                "failed to determine ktls_sendfile record count");
+            sc->statem.error_state = ERROR_STATE_SYSCALL;
+            sc->rwstate = SSL_NOTHING;
+            return -1;
+        }
+        if (!ossl_tls_record_check_usage(sc->rlayer.wrl,
+                requested_records)) {
+            SSLfatal_alert(sc, SSL_AD_NO_ALERT);
+            ssl_update_error_state(sc);
+            sc->rwstate = SSL_NOTHING;
+            return -1;
+        }
+    }
+
     ret = ktls_sendfile(SSL_get_wfd(s), fd, offset, size, &sbytes, flags);
+    if (sbytes > 0 && ossl_tls_record_has_usage_limit(sc->rlayer.wrl)) {
+        if (!ktls_sendfile_record_count(SSL_get_wfd(s), offset,
+                (size_t)sbytes, &sent_records)
+            || sent_records > requested_records
+            || !ossl_tls_record_add_usage(sc->rlayer.wrl, sent_records)) {
+            if (ERR_peek_last_error() == 0)
+                ERR_raise(ERR_LIB_SSL, ERR_R_INTERNAL_ERROR);
+            SSLfatal_alert(sc, SSL_AD_NO_ALERT);
+            ssl_update_error_state(sc);
+            sc->rwstate = SSL_NOTHING;
+            return -1;
+        }
+    }
     ssl_update_error_state(sc);
     BIO_clear_retry_flags(sc->wbio);
     if (ret < 0) {

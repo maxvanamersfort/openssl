@@ -2232,20 +2232,53 @@ void tls_set_max_frag_len(OSSL_RECORD_LAYER *rl, size_t max_frag_len)
      */
 }
 
-int tls_increment_sequence_ctr(OSSL_RECORD_LAYER *rl)
+static int tls_check_sequence_ctr(OSSL_RECORD_LAYER *rl, uint64_t records)
 {
-    if (rl->max_sequence != 0 && rl->sequence >= rl->max_sequence) {
+    if (rl->max_sequence != 0
+        && (rl->sequence > rl->max_sequence
+            || records > rl->max_sequence - rl->sequence)) {
         RLAYERfatal(rl, SSL_AD_INTERNAL_ERROR,
             SSL_R_AEAD_USAGE_LIMIT_REACHED);
         return 0;
     }
 
-    /* Increment the sequence counter */
-    if (++rl->sequence == 0) {
-        /* Sequence has wrapped */
+    if (records > UINT64_MAX - rl->sequence) {
         RLAYERfatal(rl, SSL_AD_INTERNAL_ERROR, SSL_R_SEQUENCE_CTR_WRAPPED);
         return 0;
     }
+
+    return 1;
+}
+
+int tls_increment_sequence_ctr(OSSL_RECORD_LAYER *rl)
+{
+    if (!tls_check_sequence_ctr(rl, 1))
+        return 0;
+
+    rl->sequence++;
+    return 1;
+}
+
+int ossl_tls_record_has_usage_limit(OSSL_RECORD_LAYER *rl)
+{
+    return rl->max_sequence != 0;
+}
+
+int ossl_tls_record_check_usage(OSSL_RECORD_LAYER *rl, uint64_t records)
+{
+    if (rl->max_sequence == 0)
+        return 1;
+    return tls_check_sequence_ctr(rl, records);
+}
+
+int ossl_tls_record_add_usage(OSSL_RECORD_LAYER *rl, uint64_t records)
+{
+    if (rl->max_sequence == 0)
+        return 1;
+    if (!tls_check_sequence_ctr(rl, records))
+        return 0;
+
+    rl->sequence += records;
     return 1;
 }
 
