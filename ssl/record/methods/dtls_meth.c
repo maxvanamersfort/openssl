@@ -1090,6 +1090,10 @@ int dtls_prepare_record_header(OSSL_RECORD_LAYER *rl,
     size_t maxcomplen;
     int unifiedheader = rl->version == DTLS1_3_VERSION && rl->epoch > 0;
 
+    /* Reject the record before the AEAD is invoked at its usage limit. */
+    if (!tls_check_sequence_ctr(rl))
+        return 0;
+
     templ->sequence_number = rl->sequence;
     templ->epoch = rl->epoch;
     *recdata = NULL;

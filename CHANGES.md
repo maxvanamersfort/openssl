@@ -38,6 +38,12 @@ OpenSSL 4.2
 
    *Max van Amersfort*
 
+ * Enforced the per-key AEAD usage limit for DTLS 1.3 AES-GCM write keys.
+   Once the limit is reached, records are rejected before encryption. This
+   avoids invoking the AEAD and then discarding a record at the limit.
+
+   *Max van Amersfort*
+
  * Added parameter name pointers for faster `OSSL_PARAM` decoding.
 
    *Dr Paul Dale*

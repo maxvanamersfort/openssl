@@ -442,6 +442,7 @@ int ossl_set_tls_provider_parameters(OSSL_RECORD_LAYER *rl,
     const EVP_MD *md);
 
 int tls_increment_sequence_ctr(OSSL_RECORD_LAYER *rl);
+int tls_check_sequence_ctr(OSSL_RECORD_LAYER *rl);
 int tls_get_sequence_number(OSSL_RECORD_LAYER *rl, uint64_t *sequence);
 int tls_alloc_buffers(OSSL_RECORD_LAYER *rl);
 int tls_free_buffers(OSSL_RECORD_LAYER *rl);

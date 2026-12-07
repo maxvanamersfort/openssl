@@ -10905,6 +10905,85 @@ end:
 }
 #endif
 
+#if !defined(OSSL_NO_USABLE_DTLS1_3)
+static int dtls13_aead_write_headers;
+
+static void dtls13_aead_msg_cb(int write_p, int version, int content_type,
+    const void *buf, size_t len, SSL *ssl, void *arg)
+{
+    (void)version;
+    (void)buf;
+    (void)len;
+    (void)ssl;
+    (void)arg;
+
+    if (write_p && content_type == SSL3_RT_HEADER)
+        dtls13_aead_write_headers++;
+}
+
+/* Test that DTLS 1.3 rejects a record before encryption at the limit. */
+static int test_dtls13_aead_usage_limit(void)
+{
+    SSL_CTX *cctx = NULL, *sctx = NULL;
+    SSL *clientssl = NULL, *serverssl = NULL;
+    SSL_CONNECTION *clientsc = NULL, *serversc = NULL;
+    unsigned long err;
+    unsigned char in = 1, out = 0;
+    int ret, testresult = 0;
+
+    if (!TEST_true(create_ssl_ctx_pair(libctx, DTLS_server_method(),
+            DTLS_client_method(), DTLS1_3_VERSION, DTLS1_3_VERSION,
+            &sctx, &cctx, cert, privkey))
+        || !TEST_true(SSL_CTX_set_ciphersuites(sctx,
+            "TLS_AES_128_GCM_SHA256"))
+        || !TEST_true(SSL_CTX_set_ciphersuites(cctx,
+            "TLS_AES_128_GCM_SHA256"))
+        || !TEST_true(create_ssl_objects(sctx, cctx, &serverssl, &clientssl,
+            NULL, NULL))
+        || !TEST_true(create_ssl_connection(serverssl, clientssl,
+            SSL_ERROR_NONE))
+        || !TEST_ptr(clientsc = SSL_CONNECTION_FROM_SSL_ONLY(clientssl))
+        || !TEST_ptr(serversc = SSL_CONNECTION_FROM_SSL_ONLY(serverssl))
+        || !TEST_uint64_t_eq(clientsc->rlayer.wrl->max_sequence,
+            TLS13_AES_GCM_USAGE_LIMIT))
+        goto end;
+
+    clientsc->rlayer.wrl->sequence = TLS13_AES_GCM_USAGE_LIMIT - 1;
+    serversc->rlayer.rrl->sequence = clientsc->rlayer.wrl->sequence;
+    serversc->rlayer.rrl->bitmap.max_seq_num =
+        clientsc->rlayer.wrl->sequence - 1;
+    serversc->rlayer.rrl->bitmap.map = 1;
+
+    if (!TEST_int_eq(SSL_write(clientssl, &in, sizeof(in)), sizeof(in))
+        || !TEST_int_eq(SSL_read(serverssl, &out, sizeof(out)), sizeof(out))
+        || !TEST_uchar_eq(out, in)
+        || !TEST_uint64_t_eq(clientsc->rlayer.wrl->sequence,
+            TLS13_AES_GCM_USAGE_LIMIT))
+        goto end;
+
+    dtls13_aead_write_headers = 0;
+    SSL_set_msg_callback(clientssl, dtls13_aead_msg_cb);
+    ERR_clear_error();
+    ret = SSL_write(clientssl, &in, sizeof(in));
+    err = ERR_peek_last_error();
+    if (!TEST_int_le(ret, 0)
+        || !TEST_int_eq(SSL_get_error(clientssl, ret), SSL_ERROR_SSL)
+        || !TEST_int_eq(ERR_GET_REASON(err), SSL_R_AEAD_USAGE_LIMIT_REACHED)
+        || !TEST_uint64_t_eq(clientsc->rlayer.wrl->sequence,
+            TLS13_AES_GCM_USAGE_LIMIT)
+        || !TEST_int_eq(dtls13_aead_write_headers, 0))
+        goto end;
+
+    testresult = 1;
+end:
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+    return testresult;
+}
+#endif
+
 /*
  * Test we can handle a KeyUpdate (update requested) message while
  * write data is pending in peer.
@@ -21097,6 +21176,9 @@ int setup_tests(void)
     ADD_TEST(test_tls13_aead_usage_limit_split);
     ADD_TEST(test_tls13_aead_usage_limit_ticket);
     ADD_ALL_TESTS(test_key_update_local_in_read, 2);
+#endif
+#if !defined(OSSL_NO_USABLE_DTLS1_3)
+    ADD_TEST(test_dtls13_aead_usage_limit);
 #endif
     ADD_ALL_TESTS(test_ssl_clear, 8);
     ADD_ALL_TESTS(test_max_fragment_len_ext, OSSL_NELEM(max_fragment_len_test));
